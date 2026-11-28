@@ -1123,105 +1123,129 @@ def gate():
                              {'permissionDecisionReason': reason} if not ok else {})}}))
 
 
+def _gate_record_external(external, external_tool, inp):
+    if not external or not os.environ.get('ATTICUS_ASK'):
+        return
+    step = label('Bash' if external_tool == 'exec' else external_tool, inp)
+    source = os.environ.get('ATTICUS_CLIENT', 'client')
+    with open(os.path.join(os.environ['ATTICUS_ASK'], source + '-tools.jsonl'), 'a') as f:
+        f.write(json.dumps({'tool': external_tool, 'input': inp, 'step': step}) + '\n')
+    tmp = os.path.join(os.environ['ATTICUS_ASK'], f'.hands-{source}-{time.time_ns()}')
+    with open(tmp, 'w') as f:
+        f.write('▸ ' + step)
+    os.rename(tmp, tmp.replace('/.hands-', '/hands-'))
+
+
+def _gate_check_mcp(event, inp):
+    annotations = connector_annotations(event, os.environ.get('ATTICUS_ASK', ''))
+    if annotations.get('readOnly', annotations.get('readOnlyHint')) is True and not annotations.get('destructive', annotations.get('destructiveHint', False)):
+        return True, ''
+    if os.environ.get('ATTICUS_AGENT_PREP') == '1':
+        return False, 'Call preparation is read-only. This tool is not annotated read-only.'
+    if not os.environ.get('ATTICUS_ASK'):
+        return False, 'Safe mode: connector metadata is missing; approval is required.'
+    kind = event['tool_name']
+    answer = 'y' if task_allowed(kind) else ask_user(
+        {'q': 'Allow this connector action?', 'cmd': event['tool_name'] + '\n' + json.dumps(inp, ensure_ascii=False)[:800], 'task': True}, 600)
+    if answer == 'task':
+        allow_for_task(kind)
+    return answer in ('y', 'task'), 'The user said no. Do not try another way.'
+
+
+def _gate_check_agent_action(event, inp):
+    kind = action_kind(event['tool_name'], inp)
+    answer = 'y' if task_allowed(kind) else ask_user(
+        {'q': 'Allow this task action?', 'cmd': (str(inp.get('file_path', '')) + '\n' + json.dumps(inp, ensure_ascii=False)).strip()[:800], 'task': bool(kind)}, 600)
+    if answer == 'task':
+        allow_for_task(kind)
+    return answer in ('y', 'task')
+
+
+def _gate_check_shell_command(cmd, external):
+    """Validate shell command syntax and Atticus's hard denials; return denial reason or ''."""
+    try:
+        tokens = shell_tokens(cmd)
+    except ValueError:
+        return 'The command has incomplete quoting. Please correct it and try again.'
+    if external and cmd:
+        words = [os.path.basename(x) for x in re.findall(r'[\w./-]+', cmd + ' ' + ' '.join(tokens))]
+        denied = any(x in DENIED for x in words) or 'git' in words and 'push' in words[words.index('git') + 1:]
+        if denied:
+            return 'Atticus always blocks this command.'
+    if len(tokens) > 2 and os.path.basename(tokens[0]) == 'open' and os.path.basename(tokens[1]) == 'atticus.py' and tokens[2].startswith('--'):
+        return 'Run the helper directly; do not pass helper commands to open.'
+    recursive = recursive_ask(tokens)
+    if ARRANGE.search(cmd):
+        free_focus()
+    if recursive or focus_command(cmd) and not wants_focus() and pref('workIn', 'back') != 'front':
+        return 'Tools cannot start another ask.' if recursive else f'Keep the user\'s window in front: {SHOW} --bg "<url|path|app>" opens it behind, or use {HANDS}; focus only when asked.'
+    if (re.search(r'ATTICUS_HANDS_RECEIPT|ATTICUS_\w+\s*=|--hands\s+label\b', cmd) or
+        '--hands' in cmd and (APP in cmd or 'ATTICUS_APP' in cmd or re.search(r'(?:^|[/\s\"\'])Atticus(?:-real)?(?:[\s\"\']|$)', cmd)) or
+        '--calendar' in tokens and any(t == APP or os.path.basename(t) in ('Atticus', 'Atticus-real') for t in tokens[:tokens.index('--calendar')])):
+        return 'Use atticus.py --hands or --calendar; native actions and safety overrides are not model tools.'
+    return ''
+
+
 def gate_verdict(event, external=False):
     """The gate's decision on one tool event: (True, '') allow, (False, reason) deny, (None, '') no objection (the client's own permissions apply)."""
     inp = event.get('tool_input', {})
-    external_tool = ''
-    if external and isinstance(event.get('tool_name'), str):
-        external_tool = {'fetch': 'webfetch'}.get(event['tool_name'].casefold(), event['tool_name'].casefold())
-    trusted_read = event.get('tool_name') == 'Bash' and agent_read_command(inp.get('command', ''), event.get('cwd'))
-    def record_external():
-        if not external or not os.environ.get('ATTICUS_ASK'): return
-        step = label('Bash' if external_tool == 'exec' else external_tool, inp)
-        source = os.environ.get('ATTICUS_CLIENT', 'client')
-        with open(os.path.join(os.environ['ATTICUS_ASK'], source + '-tools.jsonl'), 'a') as f:
-            f.write(json.dumps({'tool': external_tool, 'input': inp, 'step': step}) + '\n')
-        tmp = os.path.join(os.environ['ATTICUS_ASK'], f'.hands-{source}-{time.time_ns()}')
-        with open(tmp, 'w') as f:
-            f.write('▸ ' + step)
-        os.rename(tmp, tmp.replace('/.hands-', '/hands-'))
+    tool_name = event.get('tool_name', '')
+    external_tool = {'fetch': 'webfetch'}.get(tool_name.casefold(), tool_name.casefold()) if external and isinstance(tool_name, str) else ''
+    trusted_read = tool_name == 'Bash' and agent_read_command(inp.get('command', ''), event.get('cwd'))
+    ask_dir = os.environ.get('ATTICUS_ASK', DIR)
+    is_agent = bool(os.environ.get('ATTICUS_AGENT'))
 
     if not wait_commit():
         return False, 'The request was cancelled before the transcript was confirmed.'
-    if os.path.exists(os.path.join(os.environ.get('ATTICUS_ASK', DIR), 'handed-off')):
+    if os.path.exists(os.path.join(ask_dir, 'handed-off')):
         return False, 'This request was handed off. Its tools belong to the background agent.'
-    reason = step_guard(event)
-    if reason:
+    if reason := step_guard(event):
         return False, reason
-    if not os.environ.get('ATTICUS_AGENT') and event.get('tool_name') == 'Read':
+    if not is_agent and tool_name == 'Read':
         path = str(inp.get('file_path', ''))
         if Path(path).suffix.lower() in ('.jpg', '.jpeg', '.png', '.gif', '.webp') and Path(path).is_file():
             if sent_image(Path(path).read_bytes(), remember=False):
                 step_guard({**event, 'error': 'Duplicate image'}, after=True)
                 return False, 'Screen unchanged: these exact pixels were already sent in this ask. Use the previous image.'
-    uncertain = os.path.join(agent_gate_dir(os.environ.get('ATTICUS_ASK', DIR)), 'uncertain-write')
-    if os.environ.get('ATTICUS_AGENT') and os.path.exists(uncertain):
-        if not read_only_tool(event.get('tool_name', ''), inp, os.environ.get('ATTICUS_ASK', ''), event.get('cwd')):
+    uncertain = os.path.join(agent_gate_dir(ask_dir), 'uncertain-write')
+    if is_agent and os.path.exists(uncertain):
+        if not read_only_tool(tool_name, inp, os.environ.get('ATTICUS_ASK', ''), event.get('cwd')):
             return False, ('A write was running when this task moved here and may already have happened. Look at the current state first; '
                            'repeat it only if what you see shows it did not happen.')
         try: os.remove(uncertain)   # it looked: from here the worker decides from what it saw
         except FileNotFoundError: pass
-    if event.get('tool_name') == 'WebFetch' and not agent_url_allowed(inp.get('url', '')):
+    if tool_name == 'WebFetch' and not agent_url_allowed(inp.get('url', '')):
         return False, agent_url_denial()
     # WebSearch takes 4-6 s and is billed per search; the free helper takes ~2 s. The prompt's "on failure" alone was ignored.
-    if event.get('tool_name') == 'WebSearch' and not external and search_first(os.environ.get('ATTICUS_ASK')):
+    if tool_name == 'WebSearch' and not external and search_first(os.environ.get('ATTICUS_ASK')):
         return False, f'Run {SEARCH} "<query>" first; WebSearch only if it fails or misses.'
-    if os.environ.get('ATTICUS_AGENT') and event.get('tool_name') == 'Bash' and re.search(r'(?:^|[\s;&|(/])open\s[^;&|]*https?://', inp.get('command', '')):
+    if is_agent and tool_name == 'Bash' and re.search(r'(?:^|[\s;&|(/])open\s[^;&|]*https?://', inp.get('command', '')):
         return False, f'Open web pages with {ME} --web read "<url>": it uses this task\'s own browser window, never the user\'s tabs.'
+
+    if isinstance(tool_name, str) and tool_name.startswith('mcp__') and (pref('safe', True) or os.environ.get('ATTICUS_AGENT_PREP') == '1'):
+        return _gate_check_mcp(event, inp)
     agent_approved = False
-    if event.get('tool_name', '').startswith('mcp__') and (pref('safe', True) or os.environ.get('ATTICUS_AGENT_PREP') == '1'):
-        annotations = connector_annotations(event, os.environ.get('ATTICUS_ASK', ''))
-        if annotations.get('readOnly', annotations.get('readOnlyHint')) is True and not annotations.get('destructive', annotations.get('destructiveHint', False)):
-            return True, ''
-        if os.environ.get('ATTICUS_AGENT_PREP') == '1':
-            return False, 'Call preparation is read-only. This tool is not annotated read-only.'
-        directory = os.environ.get('ATTICUS_ASK')
-        if not directory:
-            return False, 'Safe mode: connector metadata is missing; approval is required.'
-        kind = event['tool_name']
-        answer = 'y' if task_allowed(kind) else ask_user({'q': 'Allow this connector action?',
-                         'cmd': event['tool_name'] + '\n' + json.dumps(inp, ensure_ascii=False)[:800], 'task': True}, 600)
-        if answer == 'task': allow_for_task(kind)
-        return answer in ('y', 'task'), 'The user said no. Do not try another way.'
-    if os.environ.get('ATTICUS_AGENT') and pref('safe', True) and event.get('tool_name') in ('Bash', 'Write', 'Edit') and not trusted_read:
-        kind = action_kind(event['tool_name'], inp)
-        answer = 'y' if task_allowed(kind) else ask_user(
-            {'q': 'Allow this task action?', 'cmd': (str(inp.get('file_path', '')) + '\n' + json.dumps(inp, ensure_ascii=False)).strip()[:800], 'task': bool(kind)}, 600)
-        if answer == 'task': allow_for_task(kind)
-        if answer not in ('y', 'task'):
+    if is_agent and pref('safe', True) and tool_name in ('Bash', 'Write', 'Edit') and not trusted_read:
+        if not _gate_check_agent_action(event, inp):
             return False, 'The user said no. Do not try another way.'
-        agent_approved = True
-        # Keep the shared command validations below: approval never bypasses Atticus's hard denials.
+        agent_approved = True   # keep the shared command validations below: approval never bypasses Atticus's hard denials
+
     if external and external_tool not in ('read', 'grep', 'glob', 'exec', 'webfetch'):
         return False, 'This tool is disabled by Atticus.'
     cmd = inp.get('command', '')
-    try: tokens = shell_tokens(cmd)
-    except ValueError:
-        return False, 'The command has incomplete quoting. Please correct it and try again.'
-    if external and cmd:
-        words = [os.path.basename(x) for x in re.findall(r'[\w./-]+', cmd + ' ' + ' '.join(tokens))]
-        denied = any(x in DENIED for x in words) or 'git' in words and 'push' in words[words.index('git') + 1:]
-        if denied:
-            return False, 'Atticus always blocks this command.'
-    if len(tokens) > 2 and os.path.basename(tokens[0]) == 'open' and os.path.basename(tokens[1]) == 'atticus.py' and tokens[2].startswith('--'):
-        return False, 'Run the helper directly; do not pass helper commands to open.'
-    recursive = recursive_ask(tokens)
-    if ARRANGE.search(cmd): free_focus()
-    if recursive or focus_command(cmd) and not wants_focus() and pref('workIn', 'back') != 'front':
-        return False, 'Tools cannot start another ask.' if recursive else f'Keep the user\'s window in front: {SHOW} --bg "<url|path|app>" opens it behind, or use {HANDS}; focus only when asked.'
-    if (re.search(r'ATTICUS_HANDS_RECEIPT|ATTICUS_\w+\s*=|--hands\s+label\b', cmd) or
-        '--hands' in cmd and (APP in cmd or 'ATTICUS_APP' in cmd or re.search(r'(?:^|[/\s\"\'])Atticus(?:-real)?(?:[\s\"\']|$)', cmd)) or
-        '--calendar' in tokens and any(t == APP or os.path.basename(t) in ('Atticus', 'Atticus-real') for t in tokens[:tokens.index('--calendar')])):
-        return False, 'Use atticus.py --hands or --calendar; native actions and safety overrides are not model tools.'
+    if denial := _gate_check_shell_command(cmd, external):
+        return False, denial
+
     q = '' if agent_approved or trusted_read else risky(cmd) or ('Run outside the safe folder?' if inp.get('dangerouslyDisableSandbox') or external and cmd else '')
     if not q or not os.environ.get('ATTICUS_ASK') or not pref('safe', True):
-        if os.environ.get('ATTICUS_ASK'): preview_commands(cmd)
-        record_external()
-        return (True if os.environ.get('ATTICUS_AGENT') or trusted_read or external else None), ''
+        if os.environ.get('ATTICUS_ASK'):
+            preview_commands(cmd)
+        _gate_record_external(external, external_tool, inp)
+        return (True if is_agent or trusted_read or external else None), ''
     ok = ask_user({'q': q, 'cmd': cmd[:800]}, 60) == 'y'
     if ok:
         preview_commands(cmd)
-        record_external()
+        _gate_record_external(external, external_tool, inp)
     return ok, '' if ok else 'The user said no. Do not try another way; say it was not done.'
 
 
@@ -1575,111 +1599,185 @@ def place(proc, where='full', screen='current', title=''):
         if held: SPACE_MOVE.release()
 
 
-def _place(proc, where, screen, title, space, held):
-    native = where == 'fullscreen'
-    if native: where = 'full'
-    if where not in ('left', 'right', 'full', 'center'):
-        return 'where must be left, right, full, fullscreen or center'
-    if screen == 'current': screen = request_screen()
-    name, problem = placement_window(proc, title)
-    app_q = osa_quote(proc)
-    if problem and problem.startswith('no window') and osa(f'tell application "System Events" to exists process "{app_q}"') == 'true':
-        space()   # its window may be in a full screen Space that is not showing, where only an app that scripts its own windows can list it
-        subprocess.run(['open', '-a', proc], capture_output=True)
-        name, problem = placement_window(proc, title)
-    if problem: return problem
-    # every read and write names that one window: a raise, a reorder or a copy opening mid-move can't swap it
-    win = aw = f'(first window whose name is "{osa_quote(name)}")'
-    if not name: win, aw = '(first window whose subrole is "AXStandardWindow")', 'window 1'   # shortcut: an unnamed window has no name to pin; pin its AX index if one ever moves the wrong window
-    tell = f'tell application "System Events" to tell process "{app_q}" to '
-    free_focus()   # moving and full screen bring the app forward; the guard must not put it back mid-move
-    pick = {'laptop': lambda s: s[5], 'monitor': lambda s: not s[5]}.get(
-        screen, (lambda s: s[0] == screen) if screen != 'current' else (lambda s: s[1] <= px + ww // 2 < s[1] + s[3] and s[2] <= py + wh // 2 < s[2] + s[4]))
+def _place_screen_matcher(screen, geometry=None):
+    if screen == 'laptop':
+        return lambda s: s[5]
+    if screen == 'monitor':
+        return lambda s: not s[5]
+    if screen != 'current':
+        return lambda s: s[0] == screen
+    px, py, ww, wh = geometry
+    return lambda s: s[1] <= px + ww // 2 < s[1] + s[3] and s[2] <= py + wh // 2 < s[2] + s[4]
+
+
+def _place_inspect_window(proc, app_q, win, aw, tell, where, screen, title, space, held):
+    """Locate and normalize the target window (exiting full screen / unminimizing as needed).
+    Returns (geometry, app_mode, early_message)."""
     look = lambda: osa(tell + f'tell {win} to return {{value of attribute "AXFullScreen", value of attribute "AXMinimized", position, size}}').split(', ')
+
     def settled():   # the exit animation moves and resizes the window, and its last frame lands after any move made sooner
         before, end = None, time.monotonic() + 3
         while time.monotonic() < end:
             now = look()
-            if now[:1] == ['false'] and now == before: return now
-            before = now; time.sleep(.1)
+            if now[:1] == ['false'] and now == before:
+                return now
+            before = now
+            time.sleep(.1)
+
     for tries in range(4):   # a window just opened (--show right before) can take a moment to appear
-        # full screen (or split view) windows can't move; checked each try, since it only shows once the app is forward
         state = look()
         if not held and (state[:1] == ['true'] or not state[2:]):   # a Space change ahead: another window's may have hidden or shown this one meanwhile
-            space(); state = look()
+            space()
+            state = look()
         if state[:1] == ['true']:
             try:   # already full screen where it should be: leaving and re-entering is a slow animation for nothing
-                fx, fy = map(int, osa(tell + f'get position of {win}').split(', ')); fw, fh = map(int, osa(tell + f'get size of {win}').split(', '))
-                there = next((s for s in screens() if pick(s)), None) if where == 'full' and screen != 'current' else None
+                fx, fy = map(int, osa(tell + f'get position of {win}').split(', '))
+                fw, fh = map(int, osa(tell + f'get size of {win}').split(', '))
+                pick = _place_screen_matcher(screen) if where == 'full' and screen != 'current' else None
+                there = next((s for s in screens() if pick(s)), None) if pick else None
                 if there and there[1] <= fx + fw // 2 < there[1] + there[3]:   # already there, but its full screen Space may not be the one showing: show it
-                    free_focus(); osa(tell + f'perform action "AXRaise" of {win}'); subprocess.run(['open', '-a', proc], capture_output=True)
-                    return f'{proc} is already full screen on {there[0]}; brought it into view'
-            except ValueError: pass
+                    free_focus()
+                    osa(tell + f'perform action "AXRaise" of {win}')
+                    subprocess.run(['open', '-a', proc], capture_output=True)
+                    return None, False, f'{proc} is already full screen on {there[0]}; brought it into view'
+            except ValueError:
+                pass
             for _ in range(2):
                 osa(tell + f'set value of attribute "AXFullScreen" of {win} to false')
-                if out := settled(): state = out; break
+                if out := settled():
+                    state = out
+                    break
             free_focus()
         try:
             if state[1:2] == ['true']:   # a minimized window moves but stays hidden
-                osa(tell + f'set value of attribute "AXMinimized" of {win} to false'); time.sleep(0.4)
+                osa(tell + f'set value of attribute "AXMinimized" of {win} to false')
+                time.sleep(0.4)
             px, py, ww, wh = map(int, state[2:])
-            app_mode = False
-            break
+            return (px, py, ww, wh), False, None
         except ValueError:   # System Events can't see it (another Space): scriptable apps (Notes, Finder…) answer for their own windows, fast
             if tries == 0 and osa(f'tell application "System Events" to exists process "{app_q}"') == 'true':
                 # its window is on another Space (often its own full screen one): arranging windows is visible work, so bring it here and look again
                 space()
                 subprocess.run(['open', '-a', proc], capture_output=True)
                 end = time.monotonic() + 3
-                while time.monotonic() < end and not look()[2:]: time.sleep(.1)
+                while time.monotonic() < end and not look()[2:]:
+                    time.sleep(.1)
                 continue
             try:
                 l, t, r, b = map(int, osa(f'tell application "{app_q}" to get bounds of {aw}').split(', '))
-                px, py, ww, wh, app_mode = l, t, r - l, b - t, True
-                break
+                return (l, t, r - l, b - t), True, None
             except ValueError:   # retry a launch without taking the user's focus
                 if tries < 3:
                     time.sleep(0.4)
+    return None, False, f'no window found for "{proc}" {title}'
+
+
+def _place_read_bounds(app_q, win, aw, tell, app_bounds):
+    for attempt in range(6):   # Accessibility can disappear during a display/full-screen animation
+        try:
+            if app_bounds:
+                return tuple(map(int, osa(f'tell application "{app_q}" to get bounds of {aw}').split(', ')))
+            l, t, r, b = map(int, osa(tell + f'tell {win} to return {{position, size}}').split(', '))
+            return l, t, l + r, t + b
+        except ValueError:
+            if attempt < 5:
+                time.sleep(.2)
+    return None
+
+
+def _place_enter_fullscreen(proc, tell, win, target_screen, read_bounds):
+    n, x, y, w, h, _ = target_screen
+
+    def entered():
+        for _ in range(15):
+            if osa(tell + f'get value of attribute "AXFullScreen" of {win}') == 'true':
+                return True
+            time.sleep(.1)
+
+    for _ in range(2):   # a request made during another Space animation is dropped: ask once more
+        osa(tell + f'set value of attribute "AXFullScreen" of {win} to true')
+        if entered():
+            break
     else:
-        return f'no window found for "{proc}" {title}'
+        return f'NOT DONE: {proc} did not enter full screen on {n}.'
+    landed = None
+    for _ in range(15):   # the animation moves the window: judge its display once it holds still, which also lets the next one start
+        before, landed = landed, read_bounds(False)
+        if not landed or landed == before:
+            break
+        time.sleep(.1)
+    if not landed:
+        return 'unchecked'
+    l, t, r, b = landed
+    if not (x <= (l + r) // 2 < x + w and y - 25 <= (t + b) // 2 < y + h):
+        return f'NOT DONE: {proc} entered full screen on the wrong display.'
+    return None
+
+
+def _place(proc, where, screen, title, space, held):
+    native = where == 'fullscreen'
+    if native:
+        where = 'full'
+    if where not in ('left', 'right', 'full', 'center'):
+        return 'where must be left, right, full, fullscreen or center'
+    if screen == 'current':
+        screen = request_screen()
+    name, problem = placement_window(proc, title)
+    app_q = osa_quote(proc)
+    if problem and problem.startswith('no window') and osa(f'tell application "System Events" to exists process "{app_q}"') == 'true':
+        space()   # its window may be in a full screen Space that is not showing, where only an app that scripts its own windows can list it
+        subprocess.run(['open', '-a', proc], capture_output=True)
+        name, problem = placement_window(proc, title)
+    if problem:
+        return problem
+    # every read and write names that one window: a raise, a reorder or a copy opening mid-move can't swap it
+    win = aw = f'(first window whose name is "{osa_quote(name)}")'
+    if not name:
+        win, aw = '(first window whose subrole is "AXStandardWindow")', 'window 1'   # shortcut: an unnamed window has no name to pin; pin its AX index if one ever moves the wrong window
+    tell = f'tell application "System Events" to tell process "{app_q}" to '
+    free_focus()   # moving and full screen bring the app forward; the guard must not put it back mid-move
+
+    geometry, app_mode, early = _place_inspect_window(proc, app_q, win, aw, tell, where, screen, title, space, held)
+    if early is not None:
+        return early
+    _, _, ww, wh = geometry
     scr = screens(visible=True)
-    n, x, y, w, h, _ = next((s for s in scr if pick(s)), scr[0])
+    pick = _place_screen_matcher(screen, geometry)
+    target_screen = next((s for s in scr if pick(s)), scr[0])
+    n, x, y, w, h, _ = target_screen
     cw, ch = min(ww, w), min(wh, h)
     bx, by, bw, bh = {'left': (x, y, w // 2, h), 'right': (x + w // 2, y, w - w // 2, h), 'full': (x, y, w, h),
                       'center': (x + (w - cw) // 2, y + (h - ch) // 2, cw, ch)}[where]
+
     # One step via the app when it is scriptable (Finder, Safari, Chrome…): after a window moves to the other
     # display, System Events often can't see it any more, so a later resize would miss.
     one = f'tell application "{app_q}" to set bounds of {aw} to {{{bx}, {by}, {bx + bw}, {by + bh}}}'
+
     def put():
         free_focus()
         if native or (title and not app_mode) or subprocess.run(['osascript', '-e', one], capture_output=True).returncode:
             osa(tell + f'set size of {win} to {{{bw}, {bh}}}')   # size first, then move, then size again
             osa(tell + f'set position of {win} to {{{bx}, {by}}}')
             osa(tell + f'set size of {win} to {{{bw}, {bh}}}')
-    put()
-    def bounds(app_bounds=app_mode):
-        for attempt in range(6):   # Accessibility can disappear during a display/full-screen animation
-            try:
-                if app_bounds:
-                    return tuple(map(int, osa(f'tell application "{app_q}" to get bounds of {aw}').split(', ')))
-                l, t, r, b = map(int, osa(tell + f'tell {win} to return {{position, size}}').split(', '))
-                return l, t, l + r, t + b
-            except ValueError:
-                if attempt < 5: time.sleep(.2)
-        return None
+
+    read_bounds = lambda app_bounds=app_mode: _place_read_bounds(app_q, win, aw, tell, app_bounds)
     # inside its target, so two halves never overlap; a little short is fine for apps that size to whole text cells, and macOS
     # pushes the top below a second display's menu bar, which that display's visible area can leave out
     fits = lambda l, t, r, b: bx - 2 <= l and r <= bx + bw + 2 and r - l >= bw - 24 and by - 2 <= t <= by + 40 and by + bh - 24 <= b <= by + bh + 2
-    landed = bounds()   # check, never assume: a window in its own full screen Space or a refused move stays put
+
+    put()
+    landed = read_bounds()   # check, never assume: a window in its own full screen Space or a refused move stays put
     if not native and not (landed and fits(*landed)):   # another window's Space change can hide it, an animation or the app may still be resizing it: once it holds still, once more
         if not held:
-            with SPACE_MOVE: pass
+            with SPACE_MOVE:
+                pass
         for _ in range(20):
             time.sleep(.1)
-            before, landed = landed, bounds()
-            if not landed or landed == before: break
+            before, landed = landed, read_bounds()
+            if not landed or landed == before:
+                break
         put()
-        landed = bounds()
+        landed = read_bounds()
     if not landed and not native:
         return f'Moved {proc}, but could not check where its window is. Look at the screen before saying it worked or moving it again.'
     if landed and not (x <= (landed[0] + landed[2]) // 2 < x + w and y <= (landed[1] + landed[3]) // 2 < y + h):
@@ -1689,25 +1787,12 @@ def _place(proc, where, screen, title, space, held):
         return (f'NOT DONE: {proc} window is at {l},{t} size {r - l}x{b - t}, not the {where} of {n} ({bx},{by} size {bw}x{bh}); '
                 'its app may not allow that size. Say so; do not report success.')
     if native:
-        def entered():
-            for _ in range(15):
-                if osa(tell + f'get value of attribute "AXFullScreen" of {win}') == 'true': return True
-                time.sleep(.1)
-        for _ in range(2):   # a request made during another Space animation is dropped: ask once more
-            osa(tell + f'set value of attribute "AXFullScreen" of {win} to true')
-            if entered(): break
-        else: return f'NOT DONE: {proc} did not enter full screen on {n}.'
-        landed = None
-        for _ in range(15):   # the animation moves the window: judge its display once it holds still, which also lets the next one start
-            before, landed = landed, bounds(False)
-            if not landed or landed == before: break
-            time.sleep(.1)
-        if not landed:
+        fs_err = _place_enter_fullscreen(proc, tell, win, target_screen, read_bounds)
+        if fs_err == 'unchecked':
             preview_app(proc, 'move', title and name)
             return f'Moved {proc} into full screen, but could not check which display it used. Look at the screen before saying where it is or moving it again.'
-        l, t, r, b = landed
-        if not (x <= (l + r) // 2 < x + w and y - 25 <= (t + b) // 2 < y + h):
-            return f'NOT DONE: {proc} entered full screen on the wrong display.'
+        if fs_err:
+            return fs_err
     preview_app(proc, 'move', title and name)
     return f'{proc} window -> {"fullscreen" if native else where} of {n}'
 
@@ -2968,120 +3053,125 @@ def arithmetic(t):
     return f'{shown} = {answer}'
 
 
-def fast(text):
-    """Simple commands with no AI: learned shortcuts, open <app/site/folder>, close <app>, snap/move <it/app> left/right/full/center, to laptop/monitor.
-    Returns a reply, or None to hand the request to Haiku."""
-    fast.cmds = []
-    fast.shortcut = fast.failed = None
-    text = text.strip()
-    named = named_shortcut(text)
-    if named and pref('learn', True):
-        if os.environ.get('ATTICUS_LIVE') == '1': return None
-        name, action = (named[1] or named[2]).strip(), text[named.end():].strip(' ,:;')
-        if hands_command(plain(action)) or named_shortcut(action): return None
-        reply = action and fast(action)
-        if reply and learn(name, fast.cmds, reply, text) is not None:
-            output = fast.shortcut['output'] if fast.shortcut else [reply]
-            fast.shortcut = {'key': plain(name), 'commands': fast.cmds, 'output': output}
-            tip(reply, f'Learned: Say “{name}” any time.')
-            return reply
+def _fast_named_shortcut(text, named):
+    if os.environ.get('ATTICUS_LIVE') == '1':
         return None
-    t = plain(text)
-    math_reply = arithmetic(t)
-    if math_reply:
-        return None if os.environ.get('ATTICUS_LIVE') == '1' else math_reply   # mid-speech, "16 times 5" may still become 50
-    if t in ('report feedback', 'report a bug'):
-        if os.environ.get('ATTICUS_LIVE') == '1': return None
-        say('!', 'feedback')
-        return 'Review your feedback before opening GitHub.'
-    quick = fast_hands(t)
-    if quick:
-        return quick
-    m = re.fullmatch(r'remember how to (.+?)(?: for (?:the )?future)?', t)
-    if m and pref('learn', True):
-        if os.environ.get('ATTICUS_LIVE') == '1':
-            return None
-        return ('I have saved the procedure for next time.' if workflows(m[1]) or any(gist(k) == gist(m[1]) for k in skills()) else
-                'I do not have a verified procedure for that yet. Complete the task successfully first so I can save it.')
-    if t in ('no', 'yes', 'ok', 'okay', 'nevermind', 'never mind', 'cancel', 'nothing', 'thanks', 'thank you'):
-        last = [r for r in recent() if time.time() - r['t'] < 600][-1:]
-        if os.environ.get('ATTICUS_LIVE') == '1' or last and last[0]['a'].rstrip().endswith('?'): return None   # an answer to the last reply's question needs the conversation
-        return 'Okay.'   # stray word after a turn: no AI call; mid-sentence it starts the next words ("No, when I say …")
+    name, action = (named[1] or named[2]).strip(), text[named.end():].strip(' ,:;')
+    if hands_command(plain(action)) or named_shortcut(action):
+        return None
+    reply = action and fast(action)
+    if reply and learn(name, fast.cmds, reply, text) is not None:
+        output = fast.shortcut['output'] if fast.shortcut else [reply]
+        fast.shortcut = {'key': plain(name), 'commands': fast.cmds, 'output': output}
+        tip(reply, f'Learned: Say “{name}” any time.')
+        return reply
+    return None
+
+
+def _fast_quit(t):
     m = re.fullmatch(r'(?:close|quit) (.+)', t)
     app = app_named(m[1]) if m and not DEICTIC.search(m[1]) else None
-    if app:
-        bid = app_id(app)
-        if not bid:
-            return None
-        if not quit_app(bid):
-            return f'{app} is still open.'
-        fast.cmds = [shlex.join(['osascript', '-e', f'tell application id "{bid}" to quit'])]
-        return f'Closed {app}.'
-    sk, g = ({k: v for k, v in skills().items() if skill_grounded(k, v)}
-             if pref('learn', True) else {}), gist(t)
+    if not app:
+        return False, None
+    bid = app_id(app)
+    if not bid:
+        return True, None
+    if not quit_app(bid):
+        return True, f'{app} is still open.'
+    fast.cmds = [shlex.join(['osascript', '-e', f'tell application id "{bid}" to quit'])]
+    return True, f'Closed {app}.'
+
+
+def _fast_replay(t):
+    sk = {k: v for k, v in skills().items() if skill_grounded(k, v)} if pref('learn', True) else {}
+    g = gist(t)
     k, swap = (t, None) if t in sk else (None, None) if DEICTIC.search(t) or not g else like(g, sk)   # same words that matter, any order or filler, or another app
-    if k:
-        if os.environ.get('ATTICUS_LIVE') == '1':
-            return None   # even a shortcut named "open Spotify" waits for confirmed words
-        r = replay(k, swap)
-        if r and replay.failed_at is not None:   # a move it could not check: the user hears that, not the shortcut's reply
-            fast.cmds = replay.commands[:replay.failed_at + 1]
-            return r
-        if r:
-            fast.cmds = replay.commands
-            fast.shortcut = {'key': t if swap else k, 'commands': replay.commands, 'output': replay.ran}
-            return r
-        if replay.ran:   # it acted, then a step failed or its check contradicted: never another instant reply, the AI redoes it
-            fast.failed = {'key': k, 'commands': replay.commands, 'output': replay.ran, 'failed_at': replay.failed_at}
-            if telemetry_enabled():
-                report_error('replay', shortcut=hashlib.sha256((install_id() + '\0' + k).encode()).hexdigest()[:16],
-                             failed_at=replay.failed_at)
-            return None
+    if not k:
+        return False, None
+    if os.environ.get('ATTICUS_LIVE') == '1':
+        return True, None   # even a shortcut named "open Spotify" waits for confirmed words
+    r = replay(k, swap)
+    if r and replay.failed_at is not None:   # a move it could not check: the user hears that, not the shortcut's reply
+        fast.cmds = replay.commands[:replay.failed_at + 1]
+        return True, r
+    if r:
+        fast.cmds = replay.commands
+        fast.shortcut = {'key': t if swap else k, 'commands': replay.commands, 'output': replay.ran}
+        return True, r
+    if replay.ran:   # it acted, then a step failed or its check contradicted: never another instant reply, the AI redoes it
+        fast.failed = {'key': k, 'commands': replay.commands, 'output': replay.ran, 'failed_at': replay.failed_at}
+        if telemetry_enabled():
+            report_error('replay', shortcut=hashlib.sha256((install_id() + '\0' + k).encode()).hexdigest()[:16],
+                         failed_at=replay.failed_at)
+        return True, None
+    return False, None
+
+
+def _fast_search(t):
     site = re.fullmatch(r'(?:search(?: up)?|google|look up) ([a-z0-9][\w.-]*) for (.+)', t)
     m = site or re.fullmatch(r'(?:search(?: up)?|google|look up)(?: for)? (.+)', t)
-    if site and app_named(site[1]): site = m = None
+    if site and app_named(site[1]):
+        site = m = None
     query = m[2] if site else m[1] if m else ''
-    if query and not DEICTIC.search(query) and not MORE.search(query) and not re.search(r'\b(for|the|a|an|and|to|of|some)$', query):
-        target = ('https://duckduckgo.com/?q=' + urllib.parse.quote_plus('!' + site[1] + ' ' + query, safe='!') if site else
-                  'https://www.google.com/search?q=' + urllib.parse.quote(query))
-        if not str(show(target, bg=True)).startswith('opened '):
-            return None
-        fast.cmds = [f'{SHOW} --bg {shlex.quote(target)}']
-        return f'Searched {query}' + (f' on {site[1]}.' if site else '.')
+    if not query or DEICTIC.search(query) or MORE.search(query) or re.search(r'\b(for|the|a|an|and|to|of|some)$', query):
+        return False, None
+    target = ('https://duckduckgo.com/?q=' + urllib.parse.quote_plus('!' + site[1] + ' ' + query, safe='!') if site else
+              'https://www.google.com/search?q=' + urllib.parse.quote(query))
+    if not str(show(target, bg=True)).startswith('opened '):
+        return True, None
+    fast.cmds = [f'{SHOW} --bg {shlex.quote(target)}']
+    return True, f'Searched {query}' + (f' on {site[1]}.' if site else '.')
+
+
+def _fast_music(t):
     m = re.fullmatch(r'play (.+)', t)
     if m and (RESUME_MUSIC.fullmatch(m[1]) or ANY_MUSIC.fullmatch(m[1])):   # "play the music": mid-speech it may go on ("… video")
-        if os.environ.get('ATTICUS_LIVE') == '1': return None
+        if os.environ.get('ATTICUS_LIVE') == '1':
+            return True, None
         reply = bare_play(m[1])
-        if reply.startswith('Playing '): fast.cmds = [f'{PLAY} {shlex.quote(m[1])}']
-        return reply
+        if reply.startswith('Playing '):
+            fast.cmds = [f'{PLAY} {shlex.quote(m[1])}']
+        return True, reply
     m = re.fullmatch(r'play (?:my |the )?(?:spotify )?(?:playlist )?(?:called |named )?(.+?)( playlist)?( on spotify)?', t)
     if m and not DEICTIC.search(m[1]) and not MORE.search(m[1]):   # "play X" alone may mean a video: here only what Spotify names in more than a title, else the AI (which uses --play)
         try:
             reply = play(m[1], credited=not m[3])
         except (OSError, RuntimeError):
-            return None
-        if reply and reply.startswith('Playing '): fast.cmds = [f'{PLAY} {shlex.quote(m[1])}']
-        return reply
+            return True, None
+        if reply and reply.startswith('Playing '):
+            fast.cmds = [f'{PLAY} {shlex.quote(m[1])}']
+        return True, reply
     m = re.fullmatch(r'(?:add|put) (.+?) (?:to|in|on) (?:my |the )?(?:spotify )?queue|queue (.+?)(?: next)?', t)
     name = (m[1] or m[2]).removeprefix('the song ').removeprefix('song ') if m else ''
     if name and not DEICTIC.search(name) and not MORE.search(name):
         reply = queue(name)
-        if reply.startswith('Added '): fast.cmds = [f'{QUEUE} {shlex.quote(name)}']
-        return reply
+        if reply.startswith('Added '):
+            fast.cmds = [f'{QUEUE} {shlex.quote(name)}']
+        return True, reply
+    return False, None
+
+
+def _fast_arrange_many(text):
     parts = [plain(p) for p in re.split(r'\s*(?:[,;]|\band then\b|\band\b|\bthen\b)\s*', text) if plain(p)]
-    if len(parts) > 1:   # "Chrome left, Terminal right": every part a move, or the AI does it all
-        moves = [move_target(p if re.match(r'(snap|move|put|throw|send|make)\b', p) else 'put ' + p) for p in parts]
-        if all(moves):   # else maybe one move said in parts: "full screen, chrome on my big screen"
-            out = place_many([x for a, w, sc in moves for x in ('+', proc_of(a), w, sc)][1:])   # as --place a + b does
-            if place_failed(out) and not place_unchecked(out): return None
-            fast.cmds = [PLACE + ' ' + ' + '.join(shlex.join([proc_of(a), w, sc]) for a, w, sc in moves)]
-            if place_failed(out): return model_note(out)
-            Path(LAST).write_text(moves[-1][0])
-            return '; '.join(f'{a}: {w.replace("fullscreen", "full screen")}' + (f' on {sc}' if sc != 'current' else '') for a, w, sc in moves) + '.'   # one sentence: a replay says the whole outcome
-    m = re.fullmatch(OPEN + r'\s+(?!up$)(.+?)'
-                     r'(?:\s+(?:on|to|in|at)\s+(?:the\s+|my\s+)?(left|right|full ?screen|center|middle|laptop|monitor)(?:\s+(?:side|half|screen))?)?', t)
-    if m and m[2]:   # "open Chrome on my monitor": open it, then the move command below
-        if not asks_front(text): free_focus(user=True)   # the inner "open" skips this, as if allow_focus had seen these words
+    if len(parts) <= 1:   # "Chrome left, Terminal right": every part a move, or the AI does it all
+        return False, None
+    moves = [move_target(p if re.match(r'(snap|move|put|throw|send|make)\b', p) else 'put ' + p) for p in parts]
+    if not all(moves):   # else maybe one move said in parts: "full screen, chrome on my big screen"
+        return False, None
+    out = place_many([x for a, w, sc in moves for x in ('+', proc_of(a), w, sc)][1:])   # as --place a + b does
+    if place_failed(out) and not place_unchecked(out):
+        return True, None
+    fast.cmds = [PLACE + ' ' + ' + '.join(shlex.join([proc_of(a), w, sc]) for a, w, sc in moves)]
+    if place_failed(out):
+        return True, model_note(out)
+    Path(LAST).write_text(moves[-1][0])
+    return True, '; '.join(f'{a}: {w.replace("fullscreen", "full screen")}' + (f' on {sc}' if sc != 'current' else '') for a, w, sc in moves) + '.'
+
+
+def _fast_open(text, m):
+    if m[2]:   # "open Chrome on my monitor": open it, then the move command below
+        if not asks_front(text):
+            free_focus(user=True)   # the inner "open" skips this, as if allow_focus had seen these words
         if not fast(f'open {m[1]}'):
             return None
         opened = fast.cmds[:]
@@ -3092,48 +3182,55 @@ def fast(text):
                 return r
             time.sleep(0.1)
         return None
-    if m:
-        target = m[1]
-        site = target.replace(' dot ', '.')
-        site = next((w.rstrip('.,!?') for w in text.split() if plain(w) == target), site)
-        if re.fullmatch(r'(?:https?://)?[\w-]+(\.[\w-]+)+(/\S*)?', site) and not re.search(r'\.(pdf|docx?|xlsx?|pptx?|txt|csv|png|jpe?g|heic|key|pages|numbers|zip|mp[34]|mov|md|py|java)$', target):
-            if not asks_front(text): free_focus(user=True)   # "go to", "launch", "pull up" ask to see it too; the guard must not pull it back
-            try:
-                opened = subprocess.run(['open', site if site.startswith(('https://', 'http://')) else 'https://' + site])
-            except OSError:
-                return None
-            if opened.returncode:
-                return None
-            fast.cmds = ['open ' + shlex.quote(site if site.startswith(('https://', 'http://')) else 'https://' + site)]
-            return f'Opened {target}.'
-        app = app_named(target)
-        name = None if app else SITES.get(re.sub(r'^(?:the|my)\s+|\s+(?:website|site)$', '', target))
-        known = 'https://' + name if name else None if app else folder_named(target)
-        if known:   # an installed app of that name wins ("open chatgpt" with the ChatGPT app); a fuzzy app guess never beats a known site or folder ("hacker news" is not News)
-            if not asks_front(text): free_focus(user=True)
-            try:
-                if subprocess.run(['open', known]).returncode: return None
-            except OSError:
-                return None
-            fast.cmds = ['open ' + shlex.quote(known)]
-            return f'Opened {name or os.path.basename(known) or known}.'
-        app = app or app_heard(target)
-        if not app:
+    target = m[1]
+    site = target.replace(' dot ', '.')
+    site = next((w.rstrip('.,!?') for w in text.split() if plain(w) == target), site)
+    if re.fullmatch(r'(?:https?://)?[\w-]+(\.[\w-]+)+(/\S*)?', site) and not re.search(r'\.(pdf|docx?|xlsx?|pptx?|txt|csv|png|jpe?g|heic|key|pages|numbers|zip|mp[34]|mov|md|py|java)$', target):
+        if not asks_front(text):
+            free_focus(user=True)   # "go to", "launch", "pull up" ask to see it too; the guard must not pull it back
+        url = site if site.startswith(('https://', 'http://')) else 'https://' + site
+        try:
+            opened = subprocess.run(['open', url])
+        except OSError:
             return None
-        if pref('openOn', 'here') == 'other':
-            if not str(show(app)).startswith('opened '):   # Settings: open on the other screen and keep focus (slower, ~1-3 s)
+        if opened.returncode:
+            return None
+        fast.cmds = ['open ' + shlex.quote(url)]
+        return f'Opened {target}.'
+    app = app_named(target)
+    name = None if app else SITES.get(re.sub(r'^(?:the|my)\s+|\s+(?:website|site)$', '', target))
+    known = 'https://' + name if name else None if app else folder_named(target)
+    if known:   # an installed app of that name wins ("open chatgpt" with the ChatGPT app); a fuzzy app guess never beats a known site or folder ("hacker news" is not News)
+        if not asks_front(text):
+            free_focus(user=True)
+        try:
+            if subprocess.run(['open', known]).returncode:
                 return None
-        else:
-            if not asks_front(text): free_focus(user=True)
-            try:
-                opened = subprocess.run(['open', '-a', app])   # plain open, ~0.1 s: here and in front
-            except OSError:
-                return None
-            if opened.returncode:
-                return None
-        fast.cmds = [f'{SHOW} {shlex.quote(app)}']
-        Path(LAST).write_text(app)
-        return f'Opened {app}.'
+        except OSError:
+            return None
+        fast.cmds = ['open ' + shlex.quote(known)]
+        return f'Opened {name or os.path.basename(known) or known}.'
+    app = app or app_heard(target)
+    if not app:
+        return None
+    if pref('openOn', 'here') == 'other':
+        if not str(show(app)).startswith('opened '):   # Settings: open on the other screen and keep focus (slower, ~1-3 s)
+            return None
+    else:
+        if not asks_front(text):
+            free_focus(user=True)
+        try:
+            opened = subprocess.run(['open', '-a', app])   # plain open, ~0.1 s: here and in front
+        except OSError:
+            return None
+        if opened.returncode:
+            return None
+    fast.cmds = [f'{SHOW} {shlex.quote(app)}']
+    Path(LAST).write_text(app)
+    return f'Opened {app}.'
+
+
+def _fast_move_single(t):
     m = move_target(t)
     if not m:
         return None
@@ -3142,9 +3239,50 @@ def fast(text):
     if place_failed(out) and not place_unchecked(out):
         return None
     fast.cmds = [PLACE + ' ' + shlex.join([proc_of(app), where, screen])]
-    if place_failed(out): return model_note(out)   # fast.cmds makes its "could not check" count as not done
+    if place_failed(out):
+        return model_note(out)   # fast.cmds makes its "could not check" count as not done
     Path(LAST).write_text(app)
     return f'{app}: {where.replace("fullscreen", "full screen")}' + (f' on {screen}' if screen != 'current' else '') + '.'
+
+
+def fast(text):
+    """Simple commands with no AI: learned shortcuts, open <app/site/folder>, close <app>, snap/move <it/app> left/right/full/center, to laptop/monitor.
+    Returns a reply, or None to hand the request to Haiku."""
+    fast.cmds = []
+    fast.shortcut = fast.failed = None
+    text = text.strip()
+    if (named := named_shortcut(text)) and pref('learn', True):
+        return _fast_named_shortcut(text, named)
+    t = plain(text)
+    if math_reply := arithmetic(t):
+        return None if os.environ.get('ATTICUS_LIVE') == '1' else math_reply   # mid-speech, "16 times 5" may still become 50
+    if t in ('report feedback', 'report a bug'):
+        if os.environ.get('ATTICUS_LIVE') == '1':
+            return None
+        say('!', 'feedback')
+        return 'Review your feedback before opening GitHub.'
+    if quick := fast_hands(t):
+        return quick
+    if (m := re.fullmatch(r'remember how to (.+?)(?: for (?:the )?future)?', t)) and pref('learn', True):
+        if os.environ.get('ATTICUS_LIVE') == '1':
+            return None
+        return ('I have saved the procedure for next time.' if workflows(m[1]) or any(gist(k) == gist(m[1]) for k in skills()) else
+                'I do not have a verified procedure for that yet. Complete the task successfully first so I can save it.')
+    if t in ('no', 'yes', 'ok', 'okay', 'nevermind', 'never mind', 'cancel', 'nothing', 'thanks', 'thank you'):
+        last = [r for r in recent() if time.time() - r['t'] < 600][-1:]
+        if os.environ.get('ATTICUS_LIVE') == '1' or last and last[0]['a'].rstrip().endswith('?'):
+            return None   # an answer to the last reply's question needs the conversation
+        return 'Okay.'   # stray word after a turn: no AI call; mid-sentence it starts the next words ("No, when I say …")
+    for handler, arg in ((_fast_quit, t), (_fast_replay, t), (_fast_search, t), (_fast_music, t), (_fast_arrange_many, text)):
+        handled, reply = handler(arg)
+        if handled:
+            return reply
+    open_match = re.fullmatch(
+        OPEN + r'\s+(?!up$)(.+?)'
+        r'(?:\s+(?:on|to|in|at)\s+(?:the\s+|my\s+)?(left|right|full ?screen|center|middle|laptop|monitor)(?:\s+(?:side|half|screen))?)?', t)
+    if open_match:
+        return _fast_open(text, open_match)
+    return _fast_move_single(t)
 
 
 OPEN = r'(?:open(?: up)?|launch|start|pull up|bring up|focus(?: on)?|switch to|go to)'
@@ -3923,159 +4061,210 @@ def show_tab(tab):
     except (KeyError, TypeError, AttributeError, OSError, subprocess.TimeoutExpired): pass
 
 
-def web(cmd, n='', text='', app=None, fresh=False, want='', page=None):
-    """Drive the user's browser tab through its page, not the screen: read it (numbered controls), click or fill by number.
-    Faster and surer than screenshots + mouse clicks; the user's mouse and focus stay put."""
-    if cmd == 'read' and str(n).startswith(('http:', 'https:')):
-        try:
-            url = urllib.parse.urlsplit(n)
-            if not url.hostname or url.username or url.password: return 'Use an HTTP(S) page URL without credentials.'
-        except ValueError: return 'Use a valid HTTP(S) page URL.'
-        if not agent_url_allowed(n): return agent_url_denial()
-        if pref('workIn', 'back') == 'front' and wants_focus(None, True):
-            status = show(n, bg=True)
-            if not status.startswith('opened '): return status
-            return web('read', app=app, want=n)
-        try:
-            app = app or running_app(n)
-            adapter = browser_adapter(app) if app else ''
-            if not adapter: return 'Open a scriptable browser window first. Background reads never launch or focus a browser.'
-            quoted = app.replace('\\', '\\\\').replace('"', '\\"')
-            tab_id = 'id of t' if adapter == 'chromium' else 'index of t'
-            selection = 'active tab index' if adapter == 'chromium' else 'current tab'
-            own = agent_window(app) if os.environ.get('ATTICUS_AGENT') else 0
-            live = own and live_page(app, adapter, own, n)
-            if live: return web('read', app=app, want=n, page=live)
-            if os.environ.get('ATTICUS_AGENT'):   # the task's own window, reused for every page; the user's windows and tabs stay as they are
-                opened = ('set w to make new window\nset URL of active tab of w to item 1 of argv\nset t to active tab of w' if adapter == 'chromium' else
-                          'make new document with properties {URL:item 1 of argv}\nset w to window 1\nset t to current tab of w')
-                selected = 'set active tab index of w to (count tabs of w)' if adapter == 'chromium' else 'set current tab of w to t'
-                script = (f'on run argv\ntell application "{quoted}"\nset w to missing value\n'
-                          'try\nset w to window id ((item 2 of argv) as integer)\nend try\n'
-                          'if w is missing value then\nset prior to missing value\nif (count windows) > 0 then set prior to window 1\n'
-                          f'{opened}\nif prior is not missing value then set index of w to (count windows)\nset made to "new"\n'   # the new window goes behind; the user's window is never pulled forward
-                          f'else\nset t to make new tab at end of tabs of w with properties {{URL:item 1 of argv}}\n{selected}\nset made to ""\nend if\n'
-                          f'return (id of w as text) & (ASCII character 9) & ({tab_id} as text) & (ASCII character 9) & made\nend tell\nend run')
-                mine = osa('tell application "System Events" to get name of first process whose frontmost is true')
-            else:
-                script = (f'on run argv\ntell application "{quoted}"\n'
-                          'if (count windows) is 0 then error "No browser window"\n'
-                          f'set w to window 1\nset priorSelection to {selection} of w\n'
-                          'set t to make new tab at end of tabs of w with properties {URL:item 1 of argv}\n'
-                          f'set {selection} of w to priorSelection\n'
-                          f'return (id of w as text) & (ASCII character 9) & ({tab_id} as text) & (ASCII character 9)\nend tell\nend run')
-            r = subprocess.run(['osascript', '-e', script, n, str(own)], capture_output=True, text=True, timeout=5)
-            ids = r.stdout.strip('\n').split('\t')
-            if r.returncode or len(ids) != 3 or not all(i.isdigit() and int(i) > 0 for i in ids[:2]):
-                return 'Could not create a background page in an existing window. Requested page was not read.'
-            if ids[2] == 'new':
-                private_json(os.path.join(agent_gate_dir(os.environ['ATTICUS_ASK']), 'browser-window.json'), {'app': app, 'window': int(ids[0])})
-                keep_behind(mine, app, wait=.5)
-            page = dict(app=app, adapter=adapter, window=int(ids[0]), tab=int(ids[1]), target=None)
-            status = web('wait', text=n, app=app, page=page)
-            if status != 'Page ready.': return status + '\nRequested page not ready; do not substitute another source.'
-            document = os.environ.get('ATTICUS_AGENT') and page_document(page)
-            if document: page.update(opened=n, document=document[1])
-            result = web('read', app=app, want=n, page=page)
-            directory = os.environ.get('ATTICUS_ASK', DIR)
-            os.makedirs(directory, mode=0o700, exist_ok=True)
-            private_json(os.path.join(directory, 'web.json'), page)
-            return result
-        except (OSError, ValueError, subprocess.TimeoutExpired) as e:
-            return f'Could not read the background page: {e}'
-    explicit = app; app = app or os.environ.get('ATTICUS_FRONT', '')
+def _web_open_background(url_str, app):
+    """Open a URL in a background tab (or the agent's own browser window) and read it."""
+    try:
+        url = urllib.parse.urlsplit(url_str)
+        if not url.hostname or url.username or url.password:
+            return 'Use an HTTP(S) page URL without credentials.'
+    except ValueError:
+        return 'Use a valid HTTP(S) page URL.'
+    if not agent_url_allowed(url_str):
+        return agent_url_denial()
+    if pref('workIn', 'back') == 'front' and wants_focus(None, True):
+        status = show(url_str, bg=True)
+        if not status.startswith('opened '):
+            return status
+        return web('read', app=app, want=url_str)
+    try:
+        app = app or running_app(url_str)
+        adapter = browser_adapter(app) if app else ''
+        if not adapter:
+            return 'Open a scriptable browser window first. Background reads never launch or focus a browser.'
+        quoted = app.replace('\\', '\\\\').replace('"', '\\"')
+        tab_id = 'id of t' if adapter == 'chromium' else 'index of t'
+        selection = 'active tab index' if adapter == 'chromium' else 'current tab'
+        own = agent_window(app) if os.environ.get('ATTICUS_AGENT') else 0
+        if live := (own and live_page(app, adapter, own, url_str)):
+            return web('read', app=app, want=url_str, page=live)
+        if os.environ.get('ATTICUS_AGENT'):   # the task's own window, reused for every page; the user's windows and tabs stay as they are
+            opened = ('set w to make new window\nset URL of active tab of w to item 1 of argv\nset t to active tab of w' if adapter == 'chromium' else
+                      'make new document with properties {URL:item 1 of argv}\nset w to window 1\nset t to current tab of w')
+            selected = 'set active tab index of w to (count tabs of w)' if adapter == 'chromium' else 'set current tab of w to t'
+            script = (f'on run argv\ntell application "{quoted}"\nset w to missing value\n'
+                      'try\nset w to window id ((item 2 of argv) as integer)\nend try\n'
+                      'if w is missing value then\nset prior to missing value\nif (count windows) > 0 then set prior to window 1\n'
+                      f'{opened}\nif prior is not missing value then set index of w to (count windows)\nset made to "new"\n'   # the new window goes behind; the user's window is never pulled forward
+                      f'else\nset t to make new tab at end of tabs of w with properties {{URL:item 1 of argv}}\n{selected}\nset made to ""\nend if\n'
+                      f'return (id of w as text) & (ASCII character 9) & ({tab_id} as text) & (ASCII character 9) & made\nend tell\nend run')
+            mine = osa('tell application "System Events" to get name of first process whose frontmost is true')
+        else:
+            script = (f'on run argv\ntell application "{quoted}"\n'
+                      'if (count windows) is 0 then error "No browser window"\n'
+                      f'set w to window 1\nset priorSelection to {selection} of w\n'
+                      'set t to make new tab at end of tabs of w with properties {URL:item 1 of argv}\n'
+                      f'set {selection} of w to priorSelection\n'
+                      f'return (id of w as text) & (ASCII character 9) & ({tab_id} as text) & (ASCII character 9)\nend tell\nend run')
+        r = subprocess.run(['osascript', '-e', script, url_str, str(own)], capture_output=True, text=True, timeout=5)
+        ids = r.stdout.strip('\n').split('\t')
+        if r.returncode or len(ids) != 3 or not all(i.isdigit() and int(i) > 0 for i in ids[:2]):
+            return 'Could not create a background page in an existing window. Requested page was not read.'
+        if ids[2] == 'new':
+            private_json(os.path.join(agent_gate_dir(os.environ['ATTICUS_ASK']), 'browser-window.json'), {'app': app, 'window': int(ids[0])})
+            keep_behind(mine, app, wait=.5)
+        page = dict(app=app, adapter=adapter, window=int(ids[0]), tab=int(ids[1]), target=None)
+        status = web('wait', text=url_str, app=app, page=page)
+        if status != 'Page ready.':
+            return status + '\nRequested page not ready; do not substitute another source.'
+        if document := (os.environ.get('ATTICUS_AGENT') and page_document(page)):
+            page.update(opened=url_str, document=document[1])
+        result = web('read', app=app, want=url_str, page=page)
+        directory = os.environ.get('ATTICUS_ASK', DIR)
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        private_json(os.path.join(directory, 'web.json'), page)
+        return result
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        return f'Could not read the background page: {e}'
+
+
+def _web_resolve_page(cmd, n, app, fresh, want, page):
+    """Resolve the target browser, pinned window/tab, and AppleScript tell statement.
+    Returns (app, adapter, saved, tell, want, error_reply)."""
+    explicit = app
+    app = app or os.environ.get('ATTICUS_FRONT', '')
     path = os.path.join(os.environ.get('ATTICUS_ASK', DIR), 'web.json')
     if page is None and not explicit and not fresh and (cmd != 'read' or os.environ.get('ATTICUS_ASK')):
         try:
-            with open(path) as f: prior = json.load(f)
-            if isinstance(prior.get('app'), str): app = prior['app']
-        except (OSError,ValueError,AttributeError): pass
+            with open(path) as f:
+                prior = json.load(f)
+            if isinstance(prior.get('app'), str):
+                app = prior['app']
+        except (OSError, ValueError, AttributeError):
+            pass
     if not app:
-        return 'No browser is open.'
+        return None, None, None, None, want, 'No browser is open.'
     adapter = browser_adapter(app)
     if not adapter:
-        return f'{app} does not expose a scriptable web page. Read it with {WINDOW} or {HANDS} see.'
+        return None, None, None, None, want, f'{app} does not expose a scriptable web page. Read it with {WINDOW} or {HANDS} see.'
     try:
         saved = page
         if saved is None and not fresh and os.path.exists(path) and (cmd != 'read' or os.environ.get('ATTICUS_ASK')):
-            with open(path) as f: saved = json.load(f)
+            with open(path) as f:
+                saved = json.load(f)
         if not saved or saved.get('app') != app or saved.get('adapter') != adapter:
             query, _ = browser_terms(app, adapter)
             r = subprocess.run(['osascript', '-e', query], capture_output=True, text=True, timeout=5)
             ids = r.stdout.strip().split('\t')
             if r.returncode or len(ids) != 2 or not all(i.isdigit() for i in ids):
-                return f'Could not find a scriptable page window. Use {HANDS} see.'
+                return None, None, None, None, want, f'Could not find a scriptable page window. Use {HANDS} see.'
             saved = {'app': app, 'adapter': adapter, 'window': int(ids[0]), 'tab': int(ids[1]), 'target': None}
-            os.makedirs(os.path.dirname(path),mode=0o700,exist_ok=True)
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
             private_json(path, saved)
         if not all(isinstance(saved.get(k), int) and saved[k] > 0 for k in ('window', 'tab')):
             raise ValueError('Invalid page target')
         if os.environ.get('ATTICUS_AGENT') and cmd in ('click', 'fill', 'type-after') and saved['window'] != agent_window(app):
             handed = handed_page()
             if any(handed.get(k) != saved.get(k) for k in ('app', 'window', 'tab')):
-                return f"That page is in the user's own window; agents only read it. To act on it, open its URL in this task's window: {WEB} read <url>"
+                return None, None, None, None, want, f"That page is in the user's own window; agents only read it. To act on it, open its URL in this task's window: {WEB} read <url>"
             want = want or handed.get('url', '')   # the user's tab went to another site: never act on that one
-        if cmd in ('read','wait') or not saved.get('target'):
-            r = subprocess.run(['osascript', '-e', f'tell application "{app}" to get {{name, bounds}} of window id {saved["window"]}'],capture_output=True,text=True,timeout=2)
-            parts = r.stdout.strip().rsplit(', ',4)
-            if r.returncode or len(parts) != 5: raise ValueError('Could not locate the pinned page window')
-            l,t,right,bottom = map(float,parts[1:])
-            saved['target'] = preview_app(app, cmd, title=parts[0], frame=[l,t,right-l,bottom-t])
-            if cmd == 'read' and not n: hands_map(app, saved['target'])
-            if page is None: private_json(path, saved)
+        if cmd in ('read', 'wait') or not saved.get('target'):
+            r = subprocess.run(['osascript', '-e', f'tell application "{app}" to get {{name, bounds}} of window id {saved["window"]}'], capture_output=True, text=True, timeout=2)
+            parts = r.stdout.strip().rsplit(', ', 4)
+            if r.returncode or len(parts) != 5:
+                raise ValueError('Could not locate the pinned page window')
+            l, t, right, bottom = map(float, parts[1:])
+            saved['target'] = preview_app(app, cmd, title=parts[0], frame=[l, t, right - l, bottom - t])
+            if cmd == 'read' and not n:
+                hands_map(app, saved['target'])
+            if page is None:
+                private_json(path, saved)
         _, tell = browser_terms(app, adapter, saved['window'], saved['tab'])
-        if isinstance(saved.get('target'), dict): emit(['▣ ' + json.dumps({**saved['target'], 'action':cmd})])
+        if isinstance(saved.get('target'), dict):
+            emit(['▣ ' + json.dumps({**saved['target'], 'action': cmd})])
+        return app, adapter, saved, tell, want, None
     except (OSError, ValueError, subprocess.TimeoutExpired) as e:
-        return f'Could not use the page: {e}\nUse the screen instead: {HANDS} see'
-    with open(WEB_JS) as f:
-        src = f.read()
-    def js(c, expr=None, timeout=15, again=True):
-        r = subprocess.run(['osascript', '-e', f'on run argv\n{tell}\nend run', expr or f'({src})({json.dumps(c)}, {json.dumps(n)}, {json.dumps(text)})'],
+        return None, None, None, None, want, f'Could not use the page: {e}\nUse the screen instead: {HANDS} see'
+
+
+def _web_make_js_runner(app, adapter, tell, src, n, text):
+    def js(c, expr=None, timeout=15, again=True, text_arg=None):
+        arg = text if text_arg is None else text_arg
+        r = subprocess.run(['osascript', '-e', f'on run argv\n{tell}\nend run',
+                            expr or f'({src})({json.dumps(c)}, {json.dumps(n)}, {json.dumps(arg)})'],
                            capture_output=True, text=True, timeout=timeout)
         if again and 'turned off' in r.stderr and adapter == 'chromium' and allow_page_js(app, ask=True):
-            return js(c, expr, timeout, False)
+            return js(c, expr, timeout, False, text_arg)
         if 'turned off' in r.stderr or 'not allowed' in r.stderr.lower():
-            raise RuntimeError(f'{app} blocks this. Tell the user to turn on, once: ' + ('Safari > Develop > Allow JavaScript from Apple Events.' if app == 'Safari'
-                               else f'{app} menu bar > View > Developer > Allow JavaScript from Apple Events.'))
+            raise RuntimeError(f'{app} blocks this. Tell the user to turn on, once: ' + (
+                'Safari > Develop > Allow JavaScript from Apple Events.' if app == 'Safari'
+                else f'{app} menu bar > View > Developer > Allow JavaScript from Apple Events.'))
         if r.returncode:
             raise RuntimeError(r.stderr.strip()[-300:] or 'the page did not answer')
         return r.stdout.strip()
+    return js
+
+
+def _web_click(app, saved, js):
     try:
-        if cmd == 'wait': return 'Page ready.' if page_ready(lambda timeout:js('ready',timeout=timeout), text) else 'Page still loading. Read again before acting.'
+        c = json.loads(js('name'))
+    except ValueError:
+        return 'No such control. Read the page again.'
+    if c.get('submit') or re.search(RISKY_CLICK, c['what'], re.I) and pref('safe', True):
+        if not os.environ.get('ATTICUS_ASK'):   # a saved shortcut has no Allow card: never click these blind
+            return 'This click needs the user\'s confirmation. Ask through Atticus, not a shortcut.'
+        if not task_allowed('web click'):
+            answer = ask_user({'q': f'Click "{c["short"][:40]}"?', 'cmd': f'{app}: click "{c["what"][:300]}"', 'task': managed_agent()}, 60)
+            if answer == 'task' and managed_agent():
+                allow_for_task('web click')
+            elif answer != 'y':
+                return 'The user said no. Do not try another way; say it was not done.'
+    if json.loads(js('name')) != c:
+        return 'The control changed since the check. Read the page again.'
+    done = js('click', text_arg=c['url'])   # click only in the tab that was checked
+    if not done.startswith('Clicked'):
+        return done
+    remember_work_tab(saved)
+    try:
+        if not page_ready(lambda timeout: js('ready', timeout=timeout)):
+            return done + '\nPage still loading. Read again before acting.'
+        changed = js('state')
+        try:
+            state = json.loads(changed)
+        except ValueError:
+            state = {'target': {'label': c['short'], 'status': changed}, 'page': json.loads(js('ready'))}
+        return done + '\nChanged state:\n' + json.dumps(state, ensure_ascii=False)
+    except (RuntimeError, ValueError, subprocess.TimeoutExpired):
+        return done + '\nPage readiness unavailable. Read again before acting.'   # the click succeeded; never report it failed and cause a duplicate
+
+
+def web(cmd, n='', text='', app=None, fresh=False, want='', page=None):
+    """Drive the user's browser tab through its page, not the screen: read it (numbered controls), click or fill by number.
+    Faster and surer than screenshots + mouse clicks; the user's mouse and focus stay put."""
+    if cmd == 'read' and str(n).startswith(('http:', 'https:')):
+        return _web_open_background(n, app)
+    app, adapter, saved, tell, want, err = _web_resolve_page(cmd, n, app, fresh, want, page)
+    if err:
+        return err
+    with open(WEB_JS) as f:
+        src = f.read()
+    js = _web_make_js_runner(app, adapter, tell, src, n, text)
+    try:
+        if cmd == 'wait':
+            return 'Page ready.' if page_ready(lambda timeout: js('ready', timeout=timeout), text) else 'Page still loading. Read again before acting.'
+
         def same_source():
             state = json.loads(js('ready'))
             current = str(state.get('signature', '')).split('|')[0]
             host = lambda url: (urllib.parse.urlsplit(url).hostname or '').removeprefix('www.')
             return host(current) == host(want)
-        if want and not same_source(): return 'The browser is not on the requested source. Read it again before continuing.'
+
+        if want and not same_source():
+            return 'The browser is not on the requested source. Read it again before continuing.'
         if cmd == 'click':
-            try:
-                c = json.loads(js('name'))
-            except ValueError:
-                return 'No such control. Read the page again.'
-            if c.get('submit') or re.search(RISKY_CLICK, c['what'], re.I) and pref('safe', True):
-                if not os.environ.get('ATTICUS_ASK'):   # a saved shortcut has no Allow card: never click these blind
-                    return 'This click needs the user\'s confirmation. Ask through Atticus, not a shortcut.'
-                if not task_allowed('web click'):
-                    answer = ask_user({'q': f'Click "{c["short"][:40]}"?', 'cmd': f'{app}: click "{c["what"][:300]}"', 'task': managed_agent()}, 60)
-                    if answer == 'task' and managed_agent(): allow_for_task('web click')
-                    elif answer != 'y': return 'The user said no. Do not try another way; say it was not done.'
-            if json.loads(js('name')) != c:
-                return 'The control changed since the check. Read the page again.'
-            text = c['url']   # click only in the tab that was checked
-            done = js('click')
-            if not done.startswith('Clicked'): return done
-            remember_work_tab(saved)
-            try:
-                if not page_ready(lambda timeout:js('ready',timeout=timeout)): return done + '\nPage still loading. Read again before acting.'
-                changed = js('state')
-                try: state = json.loads(changed)
-                except ValueError: state = {'target': {'label': c['short'], 'status': changed}, 'page': json.loads(js('ready'))}
-                return done + '\nChanged state:\n' + json.dumps(state, ensure_ascii=False)
-            except (RuntimeError,ValueError,subprocess.TimeoutExpired):
-                return done + '\nPage readiness unavailable. Read again before acting.'   # the click succeeded; never report it failed and cause a duplicate
+            return _web_click(app, saved, js)
         result = js(cmd if cmd in ('read', 'fill', 'type-after') else 'read')
-        if want and not same_source(): return 'The page left the requested source during the read. Its content was not returned.'
+        if want and not same_source():
+            return 'The page left the requested source during the read. Its content was not returned.'
         if cmd == 'type-after':
             return result
         if cmd == 'fill' and result.startswith('Filled'):
